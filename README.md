@@ -116,38 +116,126 @@ copy .env.example .env
 
 ---
 
-## 🚀 Pipeline Execution Sequence
+## 🚀 Major Commands & Quick Reference Guide
 
-You can execute the entire pipeline or individual phases using the master orchestrator (`src/main.py`):
+All pipeline stages can be executed either through the **Master Orchestrator CLI (`src/main.py`)** or as **Standalone Modules**.
 
-### 1. System Health & Connection Check
-Verify database connectivity, data paths, and API keys:
+### 1. Master Pipeline Commands
+
+| Operational Goal | Command | Description |
+| :--- | :--- | :--- |
+| **System Health Check** | `python src/main.py --status` | Validates DB connection, credentials, table row counts, and data file paths. |
+| **Run Complete Pipeline** | `python src/main.py --all` | Runs all 5 phases in order (Ingest $\to$ Geocode $\to$ Rectify $\to$ Distance $\to$ Report). |
+| **Run Ingestion Phase** | `python src/main.py --phase ingest` | Ingests 19-Nov SOA master export into `v4.soa_table_v4`. |
+| **Run Geocoding Phase** | `python src/main.py --phase geocode` | Resolves addresses via dual-tier cache and syncs SQLite to Postgres. |
+| **Run Rectification Phase**| `python src/main.py --phase rectify` | Rectifies spelling errors via Gemini API and normalizes scores. |
+| **Run Distance Phase** | `python src/main.py --phase distance` | Computes Haversine distance and updates all 124,167 audit rows. |
+| **Run Reporting Phase** | `python src/main.py --phase report` | Generates formatted Excel deliverables (`.xlsx`) in `reports/`. |
+
+---
+
+### 2. Standalone Modular Commands
+
+#### 🔹 Phase 1: Data Ingestion (`src/ingest.py`)
 ```bash
-python src/main.py --status
+# Ingest 19-Nov SOA master dump (46,685 rows) into v4.soa_table_v4
+python src/ingest.py --target v4
+
+# Ingest without dropping existing tables
+python src/ingest.py --target v4 --keep-existing
 ```
 
-### 2. Execute Complete Pipeline
-Run all phases end-to-end automatically:
+#### 🔹 Phase 2: Geocoding & Dual-Tier Caching (`src/geocoding_engine.py`)
 ```bash
-python src/main.py --all
+# Rapid in-memory resolution of addresses from local cache
+python src/geocoding_engine.py --mode cache
+
+# Synchronize local SQLite cache (api_cache) into central PostgreSQL (v3.geocode_cache)
+python src/geocoding_engine.py --mode sync-cache
+
+# Run both cache resolution and Postgres cache sync
+python src/geocoding_engine.py --mode all
 ```
 
-### 3. Execute Individual Phases
+#### 🔹 Phase 3: LLM Address Rectification (`src/llm_rectification.py`)
 ```bash
-# Phase 1: Data Ingestion into PostgreSQL
-python src/main.py --phase ingest
+# Extract and deduplicate SPELLING_MISTAKE addresses from database
+python src/llm_rectification.py --step extract
 
-# Phase 2: Dual-Tier Cache Geocoding & Sync
-python src/main.py --phase geocode
+# Run multi-threaded Gemini API workers to rectify Indian address phrasing
+python src/llm_rectification.py --step rectify
 
-# Phase 3: LLM Address Rectification
-python src/main.py --phase rectify
+# Re-geocode the LLM-rectified addresses against geocoding engine
+python src/llm_rectification.py --step geocode
 
-# Phase 4: Geospatial Distance Calculation & 124K Audit Sync
-python src/main.py --phase distance
+# Standardize score category names (e.g. SYNONYM_LOW_SCORE) in PostgreSQL
+python src/llm_rectification.py --step normalize
 
-# Phase 5: Export Client Spreadsheets & CSV Reports
-python src/main.py --phase report
+# Execute all rectification stages end-to-end
+python src/llm_rectification.py --step all
+```
+
+#### 🔹 Phase 4: Geospatial Distance Engine (`src/audit_distance.py`)
+```bash
+# Compute Haversine distances in SQL and sync all 124,167 audit rows
+python src/audit_distance.py --sync
+```
+
+#### 🔹 Phase 5: Client Spreadsheets & Reports Exporter (`src/export_reports.py`)
+```bash
+# Generate auto-spaced Excel workbooks (.xlsx) and CSV audit logs in reports/
+python src/export_reports.py --type all
+```
+
+---
+
+### 3. Key PostgreSQL Audit & Validation Queries
+
+Quick reference SQL queries to inspect and verify database tables:
+
+```sql
+-- 1. Check Active Loans in the 19-Nov Dump
+SELECT active_or_inactive, count(*) 
+FROM v4.soa_table_v4 
+GROUP BY active_or_inactive;
+
+-- 2. Inspect Geocoding Score Category Distribution across 124K Visits
+SELECT 
+    current_address_score_category, 
+    COUNT(*) as visit_count,
+    ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER(), 2) as pct
+FROM v3.soa_followup_client_data_v3_geocoded_with_distance
+GROUP BY current_address_score_category
+ORDER BY visit_count DESC;
+
+-- 3. Audit Geofence Distance Discrepancies (> 5 km from borrower address)
+SELECT 
+    COUNT(*) as total_flagged_visits,
+    COUNT(DISTINCT soa_loan_number) as unique_loans_affected
+FROM v3.soa_followup_client_data_v3_geocoded_with_distance
+WHERE current_followup_distance_km > 5.0;
+
+-- 4. Reconcile Active Loans Geocoding Coverage Summary
+WITH distinct_geo AS (
+    SELECT 
+        soa_loan_number,
+        MAX(CASE WHEN current_address_lat_long IS NOT NULL AND current_address_lat_long != '' THEN current_address_lat_long END) AS current_lat_long,
+        MAX(CASE WHEN property_address_lat_long IS NOT NULL AND property_address_lat_long != '' THEN property_address_lat_long END) AS property_lat_long,
+        MAX(CASE WHEN employment_address_lat_long IS NOT NULL AND employment_address_lat_long != '' THEN employment_address_lat_long END) AS employment_lat_long
+    FROM v3.soa_followup_client_data_v3_geocoded_with_distance
+    GROUP BY soa_loan_number
+)
+SELECT 
+    COUNT(*) AS total_active_loans,
+    COUNT(CASE WHEN g.current_lat_long IS NOT NULL THEN 1 END) AS current_present,
+    COUNT(CASE WHEN g.current_lat_long IS NULL THEN 1 END) AS current_not_present,
+    COUNT(CASE WHEN g.property_lat_long IS NOT NULL THEN 1 END) AS property_present,
+    COUNT(CASE WHEN g.property_lat_long IS NULL THEN 1 END) AS property_not_present,
+    COUNT(CASE WHEN g.employment_lat_long IS NOT NULL THEN 1 END) AS employment_present,
+    COUNT(CASE WHEN g.employment_lat_long IS NULL THEN 1 END) AS employment_not_present
+FROM v4.soa_table_v4 v4
+LEFT JOIN distinct_geo g ON v4.loan_number = g.soa_loan_number
+WHERE v4.active_or_inactive = 1;
 ```
 
 ---
